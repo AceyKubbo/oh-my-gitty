@@ -640,12 +640,14 @@ async function loadEditorContent() {
       const text = await invoke("git_file_content", { repo: targetRepo, path: e.path, rev });
       html = renderCode(text);
     } else {
-      // 合并:并排展示 BASE / OURS(当前分支) / THEIRS(传入分支)
-      const [base, ours, theirs] = await Promise.all([
-        invoke("git_file_content", { repo: targetRepo, path: e.path, rev: "BASE" }),
-        invoke("git_file_content", { repo: targetRepo, path: e.path, rev: "OURS" }),
-        invoke("git_file_content", { repo: targetRepo, path: e.path, rev: "THEIRS" }),
-      ]);
+      // 合并:并排展示 BASE / OURS(当前分支) / THEIRS(传入分支)。
+      // 单栏读取失败只在该栏提示,不让整页加载失败。
+      const revs = await Promise.allSettled(["BASE", "OURS", "THEIRS"].map((rev) =>
+        invoke("git_file_content", { repo: targetRepo, path: e.path, rev })
+      ));
+      const [base, ours, theirs] = revs.map((r) => r.status === "fulfilled"
+        ? r.value
+        : `（无法读取：${String(r.reason)}）`);
       html = renderMerge(base, ours, theirs);
     }
     if (seq !== editorLoadSeq || diffRepo !== repo || $("diff-panel").classList.contains("hidden")) return;
@@ -667,8 +669,11 @@ function renderCode(text) {
 
 // 三方合并对比:BASE / OURS / THEIRS 三栏并排
 function renderMerge(base, ours, theirs) {
-  const col = (title, text, cls) =>
-    `<div class="merge-col ${cls}"><div class="merge-col-head">${escapeHtml(title)}</div><div class="merge-col-body">${renderCode(text)}</div></div>`;
+  const col = (title, text, cls) => {
+    // 双方新增缺 BASE、单侧删除缺 OURS/THEIRS:后端返回空串,此处明确提示
+    const body = text === "" ? '<span class="d-empty">（该版本为空或不存在）</span>' : renderCode(text);
+    return `<div class="merge-col ${cls}"><div class="merge-col-head">${escapeHtml(title)}</div><div class="merge-col-body">${body}</div></div>`;
+  };
   return '<div class="merge-grid">' +
     col("基础版本 BASE", base, "m-base") +
     col("当前分支 OURS", ours, "m-ours") +

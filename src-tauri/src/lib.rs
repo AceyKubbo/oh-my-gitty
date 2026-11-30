@@ -863,6 +863,65 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn merge_editor_handles_missing_conflict_stages() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ohmygitty-merge-editor-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = dir.to_str().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@e.com"],
+            &["config", "user.name", "t"],
+        ] {
+            git::run_git(r, args).unwrap();
+        }
+        std::fs::write(dir.join("modify.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("delete.txt"), "base\n").unwrap();
+        git::stage_all(r).unwrap();
+        git::commit(r, "init").unwrap();
+
+        git::run_git(r, &["checkout", "-q", "-b", "topic"]).unwrap();
+        std::fs::write(dir.join("modify.txt"), "theirs\n").unwrap();
+        std::fs::write(dir.join("both-add.txt"), "their-add\n").unwrap();
+        std::fs::remove_file(dir.join("delete.txt")).unwrap();
+        git::stage_all(r).unwrap();
+        git::commit(r, "topic").unwrap();
+
+        git::run_git(r, &["checkout", "-q", "main"]).unwrap();
+        std::fs::write(dir.join("modify.txt"), "ours\n").unwrap();
+        std::fs::write(dir.join("both-add.txt"), "our-add\n").unwrap();
+        std::fs::write(dir.join("delete.txt"), "ours\n").unwrap();
+        git::stage_all(r).unwrap();
+        git::commit(r, "main").unwrap();
+        assert!(git::run_git(r, &["merge", "--no-edit", "topic"]).is_err());
+
+        // 常规双方修改:BASE / OURS / THEIRS 三份齐全
+        assert_eq!(file_content(r, "modify.txt", "BASE").unwrap(), "base\n");
+        assert_eq!(file_content(r, "modify.txt", "OURS").unwrap(), "ours\n");
+        assert_eq!(file_content(r, "modify.txt", "THEIRS").unwrap(), "theirs\n");
+        // 双方新增没有 BASE,单侧删除没有 THEIRS:缺失阶段返回空而不是整体失败
+        assert_eq!(file_content(r, "both-add.txt", "BASE").unwrap(), "");
+        assert_eq!(
+            file_content(r, "both-add.txt", "OURS").unwrap(),
+            "our-add\n"
+        );
+        assert_eq!(
+            file_content(r, "both-add.txt", "THEIRS").unwrap(),
+            "their-add\n"
+        );
+        assert_eq!(file_content(r, "delete.txt", "BASE").unwrap(), "base\n");
+        assert_eq!(file_content(r, "delete.txt", "OURS").unwrap(), "ours\n");
+        assert_eq!(file_content(r, "delete.txt", "THEIRS").unwrap(), "");
+        // 非冲突版本与非法标识行为不变
+        assert_eq!(file_content(r, "modify.txt", "HEAD").unwrap(), "ours\n");
+        assert!(file_content(r, "modify.txt", "bogus").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// 读取配置中的仓库列表并逐个生成状态摘要。
@@ -1443,44 +1502,58 @@ async fn git_stage_paths(repo: String, paths: Vec<String>, stage: bool) -> Resul
 /// 用于版本历史联动时读取该提交版本的文件)。二进制与超大文件直接报错,避免预览卡死。
 #[tauri::command]
 async fn git_file_content(repo: String, path: String, rev: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        const MAX_BYTES: u64 = 2 * 1024 * 1024;
-        if rev.is_empty() || rev == "WORKTREE" {
-            let p = std::path::Path::new(&repo).join(&path);
-            let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
-            if meta.len() > MAX_BYTES {
-                return Err("文件过大，无法预览".to_string());
-            }
-            let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
-            if bytes.contains(&0) {
-                return Err("二进制文件，无法预览".to_string());
-            }
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        } else {
-            let spec = match rev.as_str() {
-                "HEAD" => format!("HEAD:{path}"),
-                "INDEX" => format!(":0:{path}"),
-                "BASE" => format!(":1:{path}"),
-                "OURS" => format!(":2:{path}"),
-                "THEIRS" => format!(":3:{path}"),
-                // 版本历史联动:直接读取指定提交里的文件(<hash>:<path>)
-                _ if rev.len() >= 7
-                    && rev.len() <= 40
-                    && rev.chars().all(|c| c.is_ascii_hexdigit()) =>
-                {
-                    format!("{rev}:{path}")
-                }
-                _ => return Err("未知的版本标识".to_string()),
-            };
-            let out = git::run_git(&repo, &["show", &spec])?;
-            if out.len() > MAX_BYTES as usize {
-                return Err("文件内容过大，无法预览".to_string());
-            }
-            Ok(out)
+    tauri::async_runtime::spawn_blocking(move || file_content(&repo, &path, &rev))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn file_content(repo: &str, path: &str, rev: &str) -> Result<String, String> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    if rev.is_empty() || rev == "WORKTREE" {
+        let p = std::path::Path::new(repo).join(path);
+        let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_BYTES {
+            return Err("文件过大，无法预览".to_string());
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        // 一侧删除的冲突里工作区文件可能不存在,视为空内容,不让代码页整体失败
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if bytes.contains(&0) {
+            return Err("二进制文件，无法预览".to_string());
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        let spec = match rev {
+            "HEAD" => format!("HEAD:{path}"),
+            "INDEX" => format!(":0:{path}"),
+            "BASE" => format!(":1:{path}"),
+            "OURS" => format!(":2:{path}"),
+            "THEIRS" => format!(":3:{path}"),
+            // 版本历史联动:直接读取指定提交里的文件(<hash>:<path>)
+            _ if rev.len() >= 7
+                && rev.len() <= 40
+                && rev.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                format!("{rev}:{path}")
+            }
+            _ => return Err("未知的版本标识".to_string()),
+        };
+        // 冲突阶段并非总是三份齐全:双方新增没有 BASE,单侧删除缺 OURS/THEIRS。
+        // 缺失阶段返回空内容,否则 git show 报错会让整个合并编辑器加载失败。
+        if matches!(rev, "BASE" | "OURS" | "THEIRS")
+            && git::run_git(repo, &["cat-file", "-e", &spec]).is_err()
+        {
+            return Ok(String::new());
+        }
+        let out = git::run_git(repo, &["show", &spec])?;
+        if out.len() > MAX_BYTES as usize {
+            return Err("文件内容过大，无法预览".to_string());
+        }
+        Ok(out)
+    }
 }
 
 /// 文件夹选择走 Rust 侧 dialog 插件,前端只依赖 core.invoke
