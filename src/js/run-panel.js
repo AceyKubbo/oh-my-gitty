@@ -8,7 +8,9 @@ function customPorts(path) {
   return p ? [p] : [];
 }
 
-const RUN_LOG_MAX = 2000; // 单仓库日志最多保留行数,超出裁掉最早的
+const RUN_LOG_MAX = 5000; // 单仓库日志最多保留行数,超出裁掉最早的(虚拟滚动只渲染可视行)
+const RUN_LOG_ROW_H = 19; // 固定行高,需与 styles.css .run-log 的 --run-log-row-h 保持一致
+const RUN_LOG_OVERSCAN = 8; // 可视区上下各多渲染几行,滚动时不露白
 const RUN_HISTORY_MAX = 8; // 最近使用命令历史最多保留条数(总览页启动仍会记入)
 
 // 「运行服务器」:每个仓库一份日志缓冲 + 运行态,跨仓库切换不丢失
@@ -70,37 +72,84 @@ export function syncRunToggle() {
   btn.title = closed ? "展开日志面板" : "收起日志面板";
 }
 
-// 追加一行日志:skipBuffer=true 时仅渲染 DOM(由 renderRunLog 重建调用)
-function appendRunLine(cls, text, skipBuffer) {
-  const log = $("run-log");
-  if (!log) return;
-  if (repo && !skipBuffer) {
-    const arr = runLogs[repo] || (runLogs[repo] = []);
-    arr.push({ cls, text });
-    if (arr.length > RUN_LOG_MAX) arr.splice(0, arr.length - RUN_LOG_MAX);
-  }
-  const div = document.createElement("div");
-  if (cls) div.className = cls;
-  div.textContent = text;
-  log.appendChild(div);
-  while (log.childElementCount > RUN_LOG_MAX) log.removeChild(log.firstChild);
-  log.scrollTop = log.scrollHeight; // 自动滚到底
+// 日志缓冲是唯一数据源,DOM 里只保留可视区行;高频 stdout 合并到同一帧重绘
+let runLogFollow = false; // 新日志到达时是否自动跟随底部(用户上翻后为 false)
+let runLogFrame = 0;      // requestAnimationFrame 句柄
+const RUN_LOG_EMPTY_LINES = [];
+
+// 日志是否停在底部(留一行误差);用户上翻查看历史时不强制拉回
+function runLogAtBottom(log) {
+  return log.scrollHeight - log.scrollTop - log.clientHeight <= RUN_LOG_ROW_H;
 }
 
-// 从当前仓库的缓冲重建日志区(切换仓库时调用);无日志时显示占位提示
-function renderRunLog() {
+// 预约一次窗口重绘:逐行到来的日志不会逐条重建 DOM
+function scheduleRunLogRender(follow) {
+  if (follow) runLogFollow = true;
+  if (runLogFrame) return;
+  runLogFrame = requestAnimationFrame(() => {
+    runLogFrame = 0;
+    const shouldFollow = runLogFollow;
+    runLogFollow = false;
+    renderRunLogWindow(shouldFollow);
+  });
+}
+
+// 虚拟滚动:等高占位撑出滚动条,只把可视区(含 overscan)的行绝对定位到对应偏移
+function renderRunLogWindow(follow) {
+  const log = $("run-log"), sizer = $("run-log-sizer"), rows = $("run-log-rows");
+  if (!log || !sizer || !rows) return;
+  const lines = (repo && runLogs[repo]) || RUN_LOG_EMPTY_LINES;
+  const total = lines.length;
+  const prevTop = log.scrollTop;
+  sizer.style.height = total * RUN_LOG_ROW_H + "px";
+  log.scrollTop = follow ? log.scrollHeight : prevTop;
+  const start = Math.max(0, Math.floor(log.scrollTop / RUN_LOG_ROW_H) - RUN_LOG_OVERSCAN);
+  const end = Math.min(total, Math.ceil((log.scrollTop + log.clientHeight) / RUN_LOG_ROW_H) + RUN_LOG_OVERSCAN);
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < end; i++) {
+    const ln = lines[i];
+    const div = document.createElement("div");
+    div.className = "run-log-line" + (ln.cls ? " " + ln.cls : "");
+    div.style.top = i * RUN_LOG_ROW_H + "px";
+    div.textContent = ln.text;
+    frag.appendChild(div);
+  }
+  rows.replaceChildren(frag);
+  const empty = $("run-log-empty");
+  if (empty) empty.classList.toggle("hidden", total > 0);
+}
+
+// 追加一行日志:写入缓冲 + 预约重绘(切换仓库/清空后由 renderRunLog 同步重建)
+function appendRunLine(cls, text) {
   const log = $("run-log");
   if (!log) return;
-  log.textContent = "";
-  const lines = (repo && runLogs[repo]) || [];
-  if (!lines.length) {
-    const empty = document.createElement("div");
-    empty.className = "run-log-empty";
-    empty.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l6-6-6-6"/><path d="M12 19h8"/></svg><span>暂无运行日志</span>';
-    log.appendChild(empty);
-    return;
+  const follow = runLogAtBottom(log);
+  if (repo) {
+    const arr = runLogs[repo] || (runLogs[repo] = []);
+    arr.push({ cls, text });
+    const cut = arr.length - RUN_LOG_MAX;
+    if (cut > 0) {
+      arr.splice(0, cut);
+      // 顶部裁剪后同步上移滚动位置,避免用户正在看的内容跳位
+      if (!follow) log.scrollTop = Math.max(0, log.scrollTop - cut * RUN_LOG_ROW_H);
+    }
   }
-  for (const ln of lines) appendRunLine(ln.cls, ln.text, true);
+  scheduleRunLogRender(follow);
+}
+
+// 从当前仓库的缓冲重建日志区(切换仓库/清空/启动脚本时调用);无日志时显示占位提示
+function renderRunLog() {
+  if (runLogFrame) { cancelAnimationFrame(runLogFrame); runLogFrame = 0; }
+  runLogFollow = false;
+  renderRunLogWindow(true);
+}
+
+// 清空当前仓库(当前底部面板)的日志
+function clearRunLog() {
+  if (!repo) { toast("请先选择一个项目", false); return; }
+  runLogs[repo] = [];
+  renderRunLog();
+  toast("日志已清空", true);
 }
 
 // 运行栏右侧地址:自定义地址优先,其次实际占用端口,再其次项目配置推断端口;
@@ -437,7 +486,8 @@ export async function startServerFor(path, cmd) {
     runActiveCmd[path] = cmd;
     syncRunDots(); // 后端启动不发事件,乐观置运行态后立即点亮侧栏绿点
     touchRunLast(path); // 刷新「上次运行」时间
-    if (!runLogs[path]) runLogs[path] = [];
+    runLogs[path] = []; // 启动脚本任务自动清空该仓库旧日志,只保留本次运行的输出
+    if (path === repo) renderRunLog();
     // 后端启动不发事件(仅退出发),总览态需手动刷新图表
     if (view === "overview") import("./dashboard.js").then(({ renderDashboard }) => renderDashboard()).catch(() => {});
     // 端口要等服务起来才监听:延迟探测一次,让总览卡片尽快显示可打开的地址
@@ -493,8 +543,9 @@ export async function startServer(cmd) {
     runState[repo] = true;
     runActiveCmd[repo] = cmd;
     touchRunLast(repo); // 刷新「上次运行」时间
-    if (!runLogs[repo]) runLogs[repo] = [];
+    runLogs[repo] = []; // 启动脚本任务自动清空旧日志,避免上一次的输出混进来
     appendRunLine("sys", `$ ${cmd}`);
+    renderRunLog();
     renderRunCmds();
     // 端口要等服务起来才监听:延迟探测一次,让运行栏尽快显示可打开的端口
     const startedRepo = repo;
@@ -630,6 +681,7 @@ function saveRunPkgManager() {
 export function bindRunEvents() {
   $("btn-run-collapse").addEventListener("click", toggleRunPanel);
   $("btn-run-copy").addEventListener("click", copyRunLog);
+  $("btn-run-clear").addEventListener("click", clearRunLog);
   $("btn-run-settings").addEventListener("click", openRunSettings);
   $("run-pkg-badge").addEventListener("click", openRunSettings); // 点左侧标识直接改包管理器
   $("btn-run-settings-cancel").addEventListener("click", closeRunSettings);
@@ -651,6 +703,15 @@ export function bindRunEvents() {
     closeRunCtxMenu();
     restoreCmds();
   });
+
+  // 虚拟滚动:滚动与面板尺寸变化时只重绘可视区(拖拽改高度也由 ResizeObserver 接管)
+  const logEl = $("run-log");
+  logEl.addEventListener("scroll", () => scheduleRunLogRender(false), { passive: true });
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => scheduleRunLogRender(false)).observe(logEl);
+  } else {
+    window.addEventListener("resize", () => scheduleRunLogRender(false));
+  }
 
   // 运行日志面板顶部拖拽调整高度,并持久化到设置
   const RUN_H_MIN = 120, RUN_H_MAX = 640;
