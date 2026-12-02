@@ -1,10 +1,19 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::process::command;
 
 pub const MAX_AI_DIFF_BYTES: usize = 60_000;
+
+/// 本地 git 命令的最长执行时间。超时后终止子进程并释放仓库锁,
+/// 避免一次卡住的 git 操作让后续切换/刷新永久等待同一把锁。
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 网络类命令(拉取/推送/克隆)允许更长时间,但仍不能无限等待。
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// git 的空树对象:任何仓库中都存在,用作无父提交/无共同祖先时的对比基准
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -179,13 +188,107 @@ fn run_git_impl(repo: &str, args: &[&str], retried: bool) -> Result<String, Stri
     res
 }
 
+fn git_command(repo: &str, args: &[&str]) -> Command {
+    let mut cmd = command("git");
+    cmd.arg("-C").arg(repo).args(args);
+    // 禁止 git 弹出交互式凭据提示:否则子进程会一直等待输入,占住仓库锁。
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // 子进程独立进程组:超时时可以连同 ssh 等子进程一起终止。
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+fn git_timeout(args: &[&str]) -> Duration {
+    let network = matches!(
+        args.first().copied(),
+        Some("fetch" | "pull" | "push" | "clone")
+    ) || matches!(args, ["submodule", "update", ..]);
+    if network {
+        GIT_NETWORK_TIMEOUT
+    } else {
+        GIT_LOCAL_TIMEOUT
+    }
+}
+
+#[cfg(unix)]
+fn kill_git_process(child: &mut Child) {
+    let pid = child.id();
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    // 进程组终止失败时仍兜底终止直接子进程。
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_git_process(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 并发读取 stdout/stderr,并在超时后终止 git(含其子进程)。
+/// 既避免输出管道写满造成死锁,也避免挂起的 git 永久占用仓库锁。
+fn output_with_timeout(mut child: Child, timeout: Duration) -> Result<Output, String> {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 git 输出".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法读取 git 错误输出".to_string())?;
+    let out_job = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_job = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                kill_git_process(&mut child);
+                let _ = out_job.join();
+                let _ = err_job.join();
+                return Err(format!("等待 git 失败：{e}"));
+            }
+        }
+        if Instant::now() >= deadline {
+            kill_git_process(&mut child);
+            let _ = out_job.join();
+            let _ = err_job.join();
+            return Err(format!("git 命令超时（{} 秒）", timeout.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    Ok(Output {
+        status,
+        stdout: out_job.join().unwrap_or_default(),
+        stderr: err_job.join().unwrap_or_default(),
+    })
+}
+
 fn run_git_inner(repo: &str, args: &[&str]) -> Result<String, String> {
-    let out = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
+    let child = git_command(repo, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("无法执行 git： {e}"))?;
+    let out = output_with_timeout(child, git_timeout(args))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -220,13 +323,10 @@ fn git_stdin_impl(repo: &str, args: &[&str], input: &str, retried: bool) -> Resu
 }
 
 fn git_stdin_inner(repo: &str, args: &[&str], input: &str) -> Result<String, String> {
-    let mut child = command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    let mut child = git_command(repo, args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("无法执行 git： {e}"))?;
     use std::io::Write;
@@ -236,9 +336,7 @@ fn git_stdin_inner(repo: &str, args: &[&str], input: &str) -> Result<String, Str
         .unwrap()
         .write_all(input.as_bytes())
         .map_err(|e| format!("写入失败： {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 git 失败： {e}"))?;
+    let out = output_with_timeout(child, git_timeout(args))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -516,10 +614,7 @@ pub fn submodules(repo: &str) -> Vec<SubmoduleInfo> {
         };
         let mut parts = rest.splitn(2, char::is_whitespace);
         let oid_tok = parts.next().unwrap_or("");
-        let head: String = oid_tok
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .collect();
+        let head: String = oid_tok.chars().filter(|c| c.is_ascii_hexdigit()).collect();
         // 行尾可能带 ` (<描述>)`,去掉它只留路径(路径中若含括号,取最后一次出现的 ` (`)
         let raw_path = parts.next().unwrap_or("").trim();
         let raw_path = raw_path
@@ -887,7 +982,13 @@ pub fn push(repo: &str) -> Result<String, String> {
         Err("无法确定推送目标（仓库处于分离 HEAD 或没有分支）".into())
     };
     // git push 的进度写 stderr,而 run_git 成功只取 stdout → output 可能为空,前端 toast 会空白
-    result.map(|o| if o.trim().is_empty() { "推送成功".into() } else { o })
+    result.map(|o| {
+        if o.trim().is_empty() {
+            "推送成功".into()
+        } else {
+            o
+        }
+    })
 }
 
 pub fn pull(repo: &str) -> Result<String, String> {
@@ -917,7 +1018,13 @@ pub fn push_to_branch(repo: &str, target: &str, force: bool) -> Result<String, S
     args.push(&remote);
     args.push(&spec);
     // 同上:git push 成功时 stdout 通常为空,给前端 toast 一个非空文案
-    run_git(repo, &args).map(|o| if o.trim().is_empty() { format!("已推送到 {remote}/{branch}") } else { o })
+    run_git(repo, &args).map(|o| {
+        if o.trim().is_empty() {
+            format!("已推送到 {remote}/{branch}")
+        } else {
+            o
+        }
+    })
 }
 
 /// 推送目标远程仓库:优先取当前分支上游所在的 remote,其次 origin,最后取第一个 remote。
@@ -1094,8 +1201,12 @@ pub fn code_days(repo: &str, since: i64) -> Vec<CodeDay> {
     run_git(
         repo,
         &[
-            "log", "HEAD", &since, "--date=short",
-            "--pretty=format:%ad", "--numstat",
+            "log",
+            "HEAD",
+            &since,
+            "--date=short",
+            "--pretty=format:%ad",
+            "--numstat",
         ],
     )
     .map(|out| {
@@ -1113,7 +1224,11 @@ pub fn code_days(repo: &str, since: i64) -> Vec<CodeDay> {
             {
                 // 同日多笔提交:延续上一组,不新开
                 if days.last().map(|d| d.date != line).unwrap_or(true) {
-                    days.push(CodeDay { date: line.to_string(), add: 0, del: 0 });
+                    days.push(CodeDay {
+                        date: line.to_string(),
+                        add: 0,
+                        del: 0,
+                    });
                 }
                 continue;
             }
@@ -1264,13 +1379,23 @@ pub fn commit_files(repo: &str, hash: &str) -> Result<Vec<CommitFile>, String> {
     let base: Vec<&str> = vec![parent.as_str(), hash];
 
     let mut ns_args: Vec<&str> = vec![
-        "diff-tree", "-r", "--no-commit-id", "--no-renames", "-z", "--name-status",
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--no-renames",
+        "-z",
+        "--name-status",
     ];
     ns_args.extend(base.iter().copied());
     let ns = run_git(repo, &ns_args)?;
 
     let mut num_args: Vec<&str> = vec![
-        "diff-tree", "-r", "--no-commit-id", "--no-renames", "-z", "--numstat",
+        "diff-tree",
+        "-r",
+        "--no-commit-id",
+        "--no-renames",
+        "-z",
+        "--numstat",
     ];
     num_args.extend(base.iter().copied());
     let num = run_git(repo, &num_args)?;
@@ -1410,8 +1535,14 @@ pub fn compare(repo: &str, base: &str, target: &str) -> Result<CompareResult, St
     let mb = run_git(repo, &["merge-base", base, target])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| EMPTY_TREE.to_string());
-    let ns = run_git(repo, &["diff", "--name-status", "-z", "--no-renames", &mb, target])?;
-    let num = run_git(repo, &["diff", "--numstat", "-z", "--no-renames", &mb, target])?;
+    let ns = run_git(
+        repo,
+        &["diff", "--name-status", "-z", "--no-renames", &mb, target],
+    )?;
+    let num = run_git(
+        repo,
+        &["diff", "--numstat", "-z", "--no-renames", &mb, target],
+    )?;
     Ok(CompareResult {
         base: base.to_string(),
         target: target.to_string(),
@@ -1422,13 +1553,26 @@ pub fn compare(repo: &str, base: &str, target: &str) -> Result<CompareResult, St
 }
 
 /// 对比视图中单个文件的差异(base...target 中该文件改了什么)
-pub fn compare_file_diff(repo: &str, base: &str, target: &str, path: &str) -> Result<String, String> {
+pub fn compare_file_diff(
+    repo: &str,
+    base: &str,
+    target: &str,
+    path: &str,
+) -> Result<String, String> {
     let mb = run_git(repo, &["merge-base", base, target])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| EMPTY_TREE.to_string());
     run_git(
         repo,
-        &["diff", "--no-color", "--no-ext-diff", &mb, target, "--", path],
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            &mb,
+            target,
+            "--",
+            path,
+        ],
     )
 }
 
@@ -1467,7 +1611,10 @@ pub fn continue_operation(repo: &str) -> Result<(bool, String), String> {
         "merge" => finish_merge(repo),
         "cherry-pick" => Ok((
             true,
-            run_git(repo, &["-c", "core.editor=true", "cherry-pick", "--continue"])?,
+            run_git(
+                repo,
+                &["-c", "core.editor=true", "cherry-pick", "--continue"],
+            )?,
         )),
         "revert" => Ok((
             true,
@@ -1515,6 +1662,29 @@ pub fn finish_merge(repo: &str) -> Result<(bool, String), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn git_timeout_separates_network_commands() {
+        assert_eq!(git_timeout(&["fetch"]), GIT_NETWORK_TIMEOUT);
+        assert_eq!(git_timeout(&["push", "origin"]), GIT_NETWORK_TIMEOUT);
+        assert_eq!(git_timeout(&["submodule", "update"]), GIT_NETWORK_TIMEOUT);
+        assert_eq!(git_timeout(&["status", "--porcelain"]), GIT_LOCAL_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_timeout_kills_hanging_child() {
+        let child = std::process::Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let err = output_with_timeout(child, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("超时"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
     fn temp_repo(name: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("ohmygitty-test-{name}-{}", std::process::id()));
@@ -1528,11 +1698,7 @@ mod tests {
         .unwrap();
         run_git(dir.to_str().unwrap(), &["config", "user.name", "test"]).unwrap();
         // Windows 上 git 默认 autocrlf=true 会在检出时改写换行符,统一关闭保证内容断言跨平台一致
-        run_git(
-            dir.to_str().unwrap(),
-            &["config", "core.autocrlf", "false"],
-        )
-        .unwrap();
+        run_git(dir.to_str().unwrap(), &["config", "core.autocrlf", "false"]).unwrap();
         dir
     }
 
@@ -1777,8 +1943,7 @@ mod tests {
     #[test]
     fn upstream_and_remote_log() {
         // 建裸仓库作远程
-        let bare =
-            std::env::temp_dir().join(format!("ohmygitty-test-bare-{}", std::process::id()));
+        let bare = std::env::temp_dir().join(format!("ohmygitty-test-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&bare);
         std::fs::create_dir_all(&bare).unwrap();
         run_git(bare.to_str().unwrap(), &["init", "-q", "--bare"]).unwrap();
@@ -1877,7 +2042,10 @@ mod tests {
 
         merge(r, "feature").unwrap();
         assert_eq!(operation_state(r), "none");
-        assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap(), "feature\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "feature\n"
+        );
         assert!(repo.join("new.txt").exists());
         // 合并后 feature 的独有提交已并入当前分支
         assert_eq!(compare(r, &main, "feature").unwrap().incoming.len(), 0);
@@ -1984,7 +2152,10 @@ mod tests {
 
         // 推送当前 HEAD 到远程的 deploy 分支(远程原本没有该分支)
         let out = push_to_branch(r, "deploy", false).unwrap();
-        assert!(!out.trim().is_empty(), "推送成功必须返回非空文案,否则前端 toast 为空白");
+        assert!(
+            !out.trim().is_empty(),
+            "推送成功必须返回非空文案,否则前端 toast 为空白"
+        );
         let deploy = run_git(bare.to_str().unwrap(), &["rev-parse", "refs/heads/deploy"])
             .unwrap()
             .trim()
@@ -2009,7 +2180,10 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "diverged\n").unwrap();
         stage_all(r).unwrap();
         commit(r, "diverged").unwrap();
-        assert!(push_to_branch(r, "deploy", false).is_err(), "非快进应被拒绝");
+        assert!(
+            push_to_branch(r, "deploy", false).is_err(),
+            "非快进应被拒绝"
+        );
         fetch(r).unwrap(); // 更新 origin/deploy 的 lease 基准
         push_to_branch(r, "refs/heads/deploy", true).unwrap();
         assert_eq!(
@@ -2030,10 +2204,8 @@ mod tests {
 
     #[test]
     fn submodule_discovery_and_parent_pointer_state() {
-        let root = std::env::temp_dir().join(format!(
-            "ohmygitty-submodule-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("ohmygitty-submodule-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let child = root.join("child");
@@ -2043,7 +2215,11 @@ mod tests {
 
         // 子模块仓库:一次初始提交
         run_git(child.to_str().unwrap(), &["init", "-q"]).unwrap();
-        run_git(child.to_str().unwrap(), &["config", "user.email", "t@e.com"]).unwrap();
+        run_git(
+            child.to_str().unwrap(),
+            &["config", "user.email", "t@e.com"],
+        )
+        .unwrap();
         run_git(child.to_str().unwrap(), &["config", "user.name", "t"]).unwrap();
         std::fs::write(child.join("a.txt"), "one\n").unwrap();
         run_git(child.to_str().unwrap(), &["add", "."]).unwrap();
@@ -2051,7 +2227,11 @@ mod tests {
 
         // 父仓库:加入子模块并提交
         run_git(parent.to_str().unwrap(), &["init", "-q"]).unwrap();
-        run_git(parent.to_str().unwrap(), &["config", "user.email", "t@e.com"]).unwrap();
+        run_git(
+            parent.to_str().unwrap(),
+            &["config", "user.email", "t@e.com"],
+        )
+        .unwrap();
         run_git(parent.to_str().unwrap(), &["config", "user.name", "t"]).unwrap();
         std::fs::write(parent.join("readme.md"), "parent\n").unwrap();
         run_git(parent.to_str().unwrap(), &["add", "."]).unwrap();
@@ -2073,7 +2253,11 @@ mod tests {
         // CI 上又没有全局身份,后面在子模块里提交会因 "Author identity unknown" 失败。
         run_git(sub.to_str().unwrap(), &["config", "user.email", "t@e.com"]).unwrap();
         run_git(sub.to_str().unwrap(), &["config", "user.name", "t"]).unwrap();
-        run_git(parent.to_str().unwrap(), &["commit", "-qm", "add submodule"]).unwrap();
+        run_git(
+            parent.to_str().unwrap(),
+            &["commit", "-qm", "add submodule"],
+        )
+        .unwrap();
 
         let parent_s = parent.to_str().unwrap();
         let sub_s = sub.to_str().unwrap();

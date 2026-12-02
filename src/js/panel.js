@@ -88,12 +88,15 @@ function syncSubmoduleBanner(info) {
 // 切换仓库的加载占位:延迟 150ms 显示(毫秒级切换不闪 spinner),一旦显示至少停留 250ms(避免抖一下)
 let refreshingTimer = null;
 let refreshingShownAt = 0;
+let refreshingSeq = 0; // 新一轮显示会作废上一轮尚未执行的延迟显示/隐藏
 const REFRESH_DELAY_MS = 150;
 const REFRESH_MIN_MS = 250;
 
 export function showRefreshing() {
+  const seq = ++refreshingSeq;
   clearTimeout(refreshingTimer);
   refreshingTimer = setTimeout(() => {
+    if (seq !== refreshingSeq) return;
     refreshingShownAt = Date.now();
     $("empty-state").classList.add("hidden");
     $("panel").classList.add("hidden");
@@ -104,11 +107,15 @@ export function showRefreshing() {
 // 藏起占位:从未显示则直接返回;显示不足最短时长则延后,resolve 时占位已彻底隐藏
 function hideRefreshing() {
   clearTimeout(refreshingTimer);
+  const seq = ++refreshingSeq;
   const el = $("refreshing-state");
   if (el.classList.contains("hidden")) return Promise.resolve();
   const wait = REFRESH_MIN_MS - (Date.now() - refreshingShownAt);
   if (wait <= 0) { el.classList.add("hidden"); return Promise.resolve(); }
-  return new Promise((resolve) => setTimeout(() => { el.classList.add("hidden"); resolve(); }, wait));
+  return new Promise((resolve) => setTimeout(() => {
+    if (seq === refreshingSeq) el.classList.add("hidden");
+    resolve();
+  }, wait));
 }
 
 /* ===== 切库整体加载态 =====
@@ -116,20 +123,26 @@ function hideRefreshing() {
    运行栏/提交面板回填。期间 showPanel/showEmpty 不再提前收起占位,避免动画只盖住
    git_refresh、后续步骤却在"看似加载完"的界面里继续执行(卡顿感的主因之一)。 */
 let switchDepth = 0; // 计数而非布尔:连续快速切库时,只有最后一个结束才收起占位
+let switchToken = 0; // 只有最新一次切换有权收起加载态,过期任务不能把界面卡在 loading
 
 function isSwitching() { return switchDepth > 0; }
 
+export function isCurrentSwitch(token = switchToken) { return token === switchToken; }
+
 export function beginSwitchLoading() {
   switchDepth++;
+  const token = ++switchToken;
   const text = $("refreshing-text");
   if (text) text.textContent = "正在切换仓库…";
   showRefreshing();
+  return token;
 }
 
-export async function endSwitchLoading() {
-  switchDepth = Math.max(0, switchDepth - 1);
-  if (isSwitching()) return; // 还有未完成的切库,占位继续保留
+export async function endSwitchLoading(token = switchToken) {
+  if (token !== switchToken) return; // 期间又切了库:旧任务的收起动作直接丢弃
+  switchDepth = 1; // 过期任务可能已结束,以最新一次切换为准
   await hideRefreshing();
+  if (token === switchToken) switchDepth = 0; // 隐藏期间又切了库:不要误清新的加载态
 }
 
 export async function showEmpty(showInit) {

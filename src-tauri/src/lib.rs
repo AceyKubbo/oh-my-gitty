@@ -31,18 +31,22 @@ fn settings_load(app: tauri::AppHandle) -> Settings {
 }
 
 #[tauri::command]
-fn settings_save(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
-    let store = SettingsStore::new(&app);
-    // folder_groups 由后端 repos_add/remove/clear 维护。前端可能在添加分组前就加载了
-    // 旧 settings,随后保存时会用旧值覆盖刚写入的分组,导致递归发现的子仓库消失。
-    // 因此保存时始终以磁盘上的最新值为准,除非前端显式带来了更新的分组。
-    let mut merged = settings;
-    let on_disk = store.load();
-    if on_disk.folder_groups != merged.folder_groups {
-        // 前端值和磁盘值不同:磁盘是后端权威结果,直接采用
-        merged.folder_groups = on_disk.folder_groups;
-    }
-    store.save(&merged)
+async fn settings_save(app: tauri::AppHandle, settings: Settings) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SettingsStore::new(&app);
+        // folder_groups 由后端 repos_add/remove/clear 维护。前端可能在添加分组前就加载了
+        // 旧 settings,随后保存时会用旧值覆盖刚写入的分组,导致递归发现的子仓库消失。
+        // 因此保存时始终以磁盘上的最新值为准,除非前端显式带来了更新的分组。
+        let mut merged = settings;
+        let on_disk = store.load();
+        if on_disk.folder_groups != merged.folder_groups {
+            // 前端值和磁盘值不同:磁盘是后端权威结果,直接采用
+            merged.folder_groups = on_disk.folder_groups;
+        }
+        store.save(&merged)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -472,19 +476,30 @@ mod tests {
         git::stage_all(r).unwrap();
         git::commit(r, "init").unwrap();
 
-        let linked = std::env::temp_dir().join(format!("ohmygitty-expand-wt-{}", std::process::id()));
+        let linked =
+            std::env::temp_dir().join(format!("ohmygitty-expand-wt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&linked);
         let l = linked.to_str().unwrap();
         git::run_git(r, &["worktree", "add", "-b", "dev", l]).unwrap();
 
         let mut repos = vec!["/unrelated".to_string()];
         expand_repo_paths(&mut repos, r);
-        assert_eq!(repos.len(), 3, "主仓库与从属 worktree 都应被加入: {repos:?}");
+        assert_eq!(
+            repos.len(),
+            3,
+            "主仓库与从属 worktree 都应被加入: {repos:?}"
+        );
         assert!(repos.iter().any(|p| path_key(p) == path_key(r)));
         assert!(repos.iter().any(|p| path_key(p) == path_key(l)));
         // 主仓库在前、worktree 紧随其后
-        let main_i = repos.iter().position(|p| path_key(p) == path_key(r)).unwrap();
-        let wt_i = repos.iter().position(|p| path_key(p) == path_key(l)).unwrap();
+        let main_i = repos
+            .iter()
+            .position(|p| path_key(p) == path_key(r))
+            .unwrap();
+        let wt_i = repos
+            .iter()
+            .position(|p| path_key(p) == path_key(l))
+            .unwrap();
         assert_eq!(wt_i, main_i + 1);
 
         // 重复调用幂等
@@ -632,7 +647,11 @@ mod tests {
         let mut s = Settings::default();
         let (chosen, added) = add_path_with_discovery(&mut s, base.to_str().unwrap());
         assert!(added, "首次打开应算作新增");
-        assert_eq!(chosen, base.canonicalize().unwrap().to_string_lossy().to_string(), "切换路径应为分组根目录");
+        assert_eq!(
+            chosen,
+            base.canonicalize().unwrap().to_string_lossy().to_string(),
+            "切换路径应为分组根目录"
+        );
         assert_eq!(s.repos.len(), 1, "仅根目录作为顶层项目");
         let children = s.folder_groups.get(&chosen).unwrap();
         assert_eq!(children.len(), 2, "应发现两个子仓库");
@@ -764,7 +783,11 @@ mod tests {
         let other = mk("other");
         // Swift:SwiftUI/AppKit 源码 → macOS 桌面端应用
         let swift_app = mk("swiftapp");
-        std::fs::write(swift_app.join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
+        std::fs::write(
+            swift_app.join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
         std::fs::create_dir_all(swift_app.join("Sources/App")).unwrap();
         std::fs::write(
             swift_app.join("Sources/App/main.swift"),
@@ -782,9 +805,17 @@ mod tests {
         std::fs::write(swift_api.join("Sources/Api/main.swift"), "import Vapor").unwrap();
         // Swift:纯库(无 UI 无服务器框架)→ 其他
         let swift_lib = mk("swiftlib");
-        std::fs::write(swift_lib.join("Package.swift"), "// swift-tools-version: 6.0").unwrap();
+        std::fs::write(
+            swift_lib.join("Package.swift"),
+            "// swift-tools-version: 6.0",
+        )
+        .unwrap();
         std::fs::create_dir_all(swift_lib.join("Sources/Lib")).unwrap();
-        std::fs::write(swift_lib.join("Sources/Lib/lib.swift"), "public struct Lib {}").unwrap();
+        std::fs::write(
+            swift_lib.join("Sources/Lib/lib.swift"),
+            "public struct Lib {}",
+        )
+        .unwrap();
         // Flutter → 移动端
         let flutter = mk("flutter");
         std::fs::write(flutter.join("pubspec.yaml"), "name: app\n").unwrap();
@@ -939,11 +970,7 @@ async fn repos_status_all(app: tauri::AppHandle) -> Vec<RepoSummary> {
                 .enumerate()
                 .map(|(i, p)| {
                     let children = groups.get(p).cloned().unwrap_or_default();
-                    (
-                        i,
-                        p,
-                        s.spawn(move || summarize_with_children(p, &children)),
-                    )
+                    (i, p, s.spawn(move || summarize_with_children(p, &children)))
                 })
                 .collect();
             let mut out: Vec<(usize, RepoSummary)> = Vec::with_capacity(handles.len());
@@ -1355,7 +1382,10 @@ where
     }
     let old = std::mem::take(items);
     let mut by_index: std::collections::HashMap<usize, T> = old.into_iter().enumerate().collect();
-    *items = perm.into_iter().filter_map(|i| by_index.remove(&i)).collect();
+    *items = perm
+        .into_iter()
+        .filter_map(|i| by_index.remove(&i))
+        .collect();
 }
 
 #[tauri::command]
@@ -1373,7 +1403,8 @@ fn repos_remove(app: tauri::AppHandle, path: String) -> Result<Vec<String>, Stri
         .collect();
     s.folder_groups.retain(|root, _| normalize(root) != key);
     if !removed_children.is_empty() {
-        s.repos.retain(|p| !removed_children.iter().any(|c| path_key(c) == path_key(p)));
+        s.repos
+            .retain(|p| !removed_children.iter().any(|c| path_key(c) == path_key(p)));
     }
     // 单独移除某个子仓库时,从分组的 children 中也去掉,避免叶子重新出现
     for children in s.folder_groups.values_mut() {
@@ -1387,11 +1418,15 @@ fn repos_remove(app: tauri::AppHandle, path: String) -> Result<Vec<String>, Stri
 }
 
 #[tauri::command]
-fn repos_set_current(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let store = SettingsStore::new(&app);
-    let mut s = store.load();
-    s.last_repo = Some(path);
-    store.save(&s)
+async fn repos_set_current(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = SettingsStore::new(&app);
+        let mut s = store.load();
+        s.last_repo = Some(path);
+        store.save(&s)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 清空全部项目(关闭所有项目)
@@ -1705,11 +1740,16 @@ async fn git_refresh(
     }
 
     let head = st.head.clone();
-    // upstream 取自 status(已解析);未设置上游时才兜底查第一个远程跟踪分支
-    let remote_name = st
-        .upstream
-        .clone()
-        .or_else(|| git::first_remote_branch(&repo));
+    // upstream 取自 status(已解析);未设置上游时才兜底查第一个远程跟踪分支。
+    // 兜底查询也是同步 git 进程,放进阻塞线程,避免占住 tokio worker。
+    let remote_name = if let Some(upstream) = st.upstream.clone() {
+        Some(upstream)
+    } else {
+        let r_remote = repo.clone();
+        tauri::async_runtime::spawn_blocking(move || git::first_remote_branch(&r_remote))
+            .await
+            .unwrap_or_default()
+    };
     let ahead = st.ahead;
     let behind = st.behind;
 
@@ -1831,7 +1871,11 @@ async fn git_cherry_pick(repo: String, hash: String) -> OpResult {
 
 /// 两分支对比:传入提交、落后提交数、改动文件清单
 #[tauri::command]
-async fn git_compare(repo: String, base: String, target: String) -> Result<git::CompareResult, String> {
+async fn git_compare(
+    repo: String,
+    base: String,
+    target: String,
+) -> Result<git::CompareResult, String> {
     tauri::async_runtime::spawn_blocking(move || git::compare(&repo, &base, &target))
         .await
         .map_err(|e| e.to_string())?
@@ -1879,19 +1923,17 @@ async fn git_continue(repo: String) -> Result<ContinueResult, String> {
 /// 终止进行中的合并/挑拣/回退
 #[tauri::command]
 async fn git_abort(repo: String) -> OpResult {
-    op(
-        tauri::async_runtime::spawn_blocking(move || {
-            git::abort_operation(&repo).and_then(|aborted| {
-                if aborted {
-                    Ok("已终止当前操作".to_string())
-                } else {
-                    Err("当前没有进行中的操作".to_string())
-                }
-            })
+    op(tauri::async_runtime::spawn_blocking(move || {
+        git::abort_operation(&repo).and_then(|aborted| {
+            if aborted {
+                Ok("已终止当前操作".to_string())
+            } else {
+                Err("当前没有进行中的操作".to_string())
+            }
         })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string())),
-    )
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string())))
 }
 
 #[tauri::command]
@@ -2146,9 +2188,8 @@ fn run_gh(args: &[&str]) -> Result<String, String> {
             candidates.push(std::path::PathBuf::from(program_files).join("GitHub CLI/gh.exe"));
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(
-                std::path::PathBuf::from(local_app_data).join("Programs/GitHub CLI/gh.exe"),
-            );
+            candidates
+                .push(std::path::PathBuf::from(local_app_data).join("Programs/GitHub CLI/gh.exe"));
         }
     }
     for gh in candidates {

@@ -1,15 +1,16 @@
 /* 侧栏:项目列表(渲染/拖拽排序/右键菜单/宽度模式) + 项目管理(打开/添加/克隆/移除/初始化)
    + 仓库摘要加载(loadRepos) + 后台 fetch + 仓库切换 */
 import { $, invoke, toast, setButtonLoading, repoAvatarColor, settings, repos, repo, view, setRepos, setRepo, setNumBadge } from "./state.js";
-import { refresh, showRefreshing, beginSwitchLoading, endSwitchLoading } from "./panel.js";
+import { refresh, showRefreshing, beginSwitchLoading, endSwitchLoading, isCurrentSwitch } from "./panel.js";
 import { syncRunPanel, runningRepos } from "./run-panel.js";
-import { syncRepoFileWatcher } from "./file-watcher.js";
+import { syncRepoFileWatcher, cancelRepoFileWatcherRefresh } from "./file-watcher.js";
 import { refreshTip } from "./tooltip.js";
 
 const SIDEBAR_MIN = 48, SIDEBAR_MAX = 420; // 侧栏拖拽宽度范围
 const SIDEBAR_COMPACT_MAX = 96; // 简洁展示的宽度上限(含);更宽自动切全面展示
 
-let fetching = false; // 后台 fetch 防重入:定时器与手动刷新共用
+const fetchingRepos = new Set(); // 后台 fetch 按仓库防重入:一个仓库卡住不影响其它仓库
+let fetchTimer = null; // 切库后延迟 fetch 的定时器,切换时必须取消
 let ctxRepo = null; // 右键菜单当前目标项目路径(仅菜单打开期间有效)
 let dragPath = null; // 正在拖拽的项目路径
 let dragState = null; // pointerdown 待定状态(移动超过阈值前不视为拖拽)
@@ -203,8 +204,8 @@ export function syncSidebarVisibility() {
 export async function fetchRemote(targetRepo) {
   // 可指定目标仓库:切库后延迟触发时,即使期间又切了库也不会把旧库数据刷到新界面。
   const target = targetRepo || repo;
-  if (!target || fetching) return;
-  fetching = true;
+  if (!target || fetchingRepos.has(target)) return;
+  fetchingRepos.add(target);
   try {
     const r = await invoke("git_fetch", { repo: target });
     if (r && r.ok === false) return; // 无远程/无网络/认证失败等:静默忽略
@@ -213,20 +214,26 @@ export async function fetchRemote(targetRepo) {
     if (view === "repo") await refresh();
     else await loadRepos();
   } catch (_) { /* 静默 */ }
-  finally { fetching = false; }
+  finally { fetchingRepos.delete(target); }
 }
 
 /* ===== 仓库切换 ===== */
 export async function switchRepo(path) {
   if (path === repo && view === "repo") return;
-  // 一个整体加载态覆盖下面所有步骤;异常时也保证收起,不会把界面卡在 loading。
-  beginSwitchLoading();
+  // 取消上一次切库遗留的后台任务,避免旧 fetch/防抖刷新抢占新仓库的 git 锁。
+  clearTimeout(fetchTimer);
+  fetchTimer = null;
+  cancelRepoFileWatcherRefresh();
+  // 每个 await 之后都校验 token:期间又切了库就立即退出,旧任务不再写新界面。
+  const token = beginSwitchLoading();
   try {
     const { leaveOverview } = await import("./dashboard.js"); // 从总览点进项目:恢复仓库级界面
+    if (!isCurrentSwitch(token)) return;
     leaveOverview();
     setRepo(path);
     settings.last_repo = path;
     try { await invoke("repos_set_current", { path }); } catch (_) {}
+    if (!isCurrentSwitch(token)) return;
     // 目标是子模块时,若父项目分组处于收起态则自动展开,保证叶子高亮可见
     const entry = findRepoEntry(path);
     if (entry && entry.submodule && entry.parent && !expandedSet().has(entry.parent)) {
@@ -238,15 +245,21 @@ export async function switchRepo(path) {
     }
     updateSidebarActive(path); // 只切高亮与滚动,不重建列表(重建会让全部状态行闪烁)
     await refresh();
+    if (!isCurrentSwitch(token)) return;
     await syncRepoFileWatcher();
+    if (!isCurrentSwitch(token)) return;
     syncRunPanel(); // 切到新仓库:回填其运行命令、刷新日志与运行态
     // 提交面板跟随项目:切走隐藏,切回恢复(动态 import 断开与 git-ops 的循环依赖)
     import("./git-ops.js").then(({ syncCommitPop }) => syncCommitPop()).catch(() => {});
     // 后台核对远程状态延后触发:避免 fetch + 二次 refresh 与切库本身的 git 进程
     // 抢占同一仓库锁,也不会在加载动画刚消失时立刻引起一次整屏重绘。
-    setTimeout(() => fetchRemote(path), 600);
+    fetchTimer = setTimeout(() => {
+      fetchTimer = null;
+      if (!isCurrentSwitch(token)) return;
+      fetchRemote(path);
+    }, 600);
   } finally {
-    await endSwitchLoading();
+    await endSwitchLoading(token);
   }
 }
 

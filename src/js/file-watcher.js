@@ -25,6 +25,11 @@ export async function syncRepoFileWatcher() {
   }
 }
 
+export function cancelRepoFileWatcherRefresh() {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+}
+
 export function disposeRepoFileWatcher() {
   if (unlisten) unlisten();
   unlisten = null;
